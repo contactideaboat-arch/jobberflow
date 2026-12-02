@@ -5,4 +5,5 @@
 - [x] Apply required package security update and check preview errors.
 
 # Data cleanup
-- [ ] Clear business records while retaining user accounts, roles, and company settings.
+- [x] Clear business records while retaining user accounts, roles, and company settings.
+- [x] Correct the shared error-screen type and verify the preview build.
