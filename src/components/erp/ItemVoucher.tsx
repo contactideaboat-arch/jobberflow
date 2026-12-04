@@ -44,7 +44,7 @@ import {
   SheetTitle,
 } from "@/components/ui/sheet";
 import { Textarea } from "@/components/ui/textarea";
-import { canWrite, db, useInvalidate, useRole, useRows } from "@/hooks/use-erp";
+import { canWrite, db, useInvalidate, useRole, useRows, useStockAsOf } from "@/hooks/use-erp";
 import { KG, NUM, dmy, errMsg, printElement, today } from "@/lib/erp";
 
 export type ExtraField = {
@@ -65,7 +65,7 @@ export type ItemVoucherConfig = {
   itemTable: string;
   postRpc: string;
   needsJobber: boolean;
-  /** Source jobber for a jobber-to-jobber movement; optional. */ 
+  /** Source jobber for a jobber-to-jobber movement; optional. */
   sourceJobber?: boolean;
   /** where the stock is deducted from, used to show live availability */
   stockScope: "WAREHOUSE" | "JOBBER" | "NONE";
@@ -165,7 +165,27 @@ export function ItemVoucher({ config }: { config: ItemVoucherConfig }) {
     string | undefined;
 
   const balanceJobberId = config.sourceJobber ? fromJobberId : jobberId;
+
+  /*
+   * Availability is asked for the voucher's own date, not for today. Posting
+   * validates the same way in SQL, so the figure on screen and the rule the
+   * database applies are the same figure. Today's aggregates are only a
+   * fallback for the instant before the as-of call returns.
+   */
+  const asOf = useStockAsOf(config.stockScope, date, balanceJobberId, open && !pending);
+  const asOfRows = asOf.data ?? null;
+  /*
+   * If the as-of function is not deployed yet, fall back to today's aggregate
+   * rather than blocking the form or leaving the column blank forever. That
+   * keeps the screen usable in the window between deploying the app and running
+   * the migration.
+   */
+  const stockReady = !!asOfRows || asOf.isError;
+
   const available = (materialId: string) => {
+    if (asOfRows) {
+      return Number(asOfRows.find((r) => r.material_id === materialId)?.balance ?? 0);
+    }
     if (config.stockScope === "WAREHOUSE")
       return Number((wh ?? []).find((r: any) => r.material_id === materialId)?.balance ?? 0);
     if (config.stockScope === "JOBBER")
@@ -234,16 +254,21 @@ export function ItemVoucher({ config }: { config: ItemVoucherConfig }) {
   const validate = () => {
     const next: Errors = { rows: {} };
     if (config.needsJobber && !jobberId) next.jobber = "Choose the jobber.";
-    if (config.sourceJobber && !fromJobberId) next.fromJobber = "Choose the source jobber." ;
-    if (config.sourceJobber && fromJobberId && fromJobberId === jobberId) next.fromJobber = "Source and destination jobber must differ.";
+    if (config.sourceJobber && !fromJobberId) next.fromJobber = "Choose the source jobber.";
+    if (config.sourceJobber && fromJobberId && fromJobberId === jobberId)
+      next.fromJobber = "Source and destination jobber must differ.";
     if (!lines.length) next.lines = "Add at least one material line.";
     const seen = new Set<string>();
     lines.forEach((l, i) => {
       if (!l.material_id) next.rows![i] = "Choose a material.";
       else if (seen.has(l.material_id)) next.rows![i] = "This material is already on the voucher.";
       else if (!(Number(l.quantity) > 0)) next.rows![i] = "Enter a quantity more than zero.";
-      else if (config.stockScope !== "NONE" && Number(l.quantity) > available(l.material_id))
-        next.rows![i] = `Only ${KG(available(l.material_id))} available.`;
+      else if (
+        config.stockScope !== "NONE" &&
+        stockReady &&
+        Number(l.quantity) > available(l.material_id)
+      )
+        next.rows![i] = `Only ${KG(available(l.material_id))} available as on ${dmy(date)}.`;
       seen.add(l.material_id);
     });
     setErrors(next);
@@ -251,7 +276,15 @@ export function ItemVoucher({ config }: { config: ItemVoucherConfig }) {
   };
 
   const refreshStock = () =>
-    invalidate([listKey, ["warehouse_stock"], ["jobber_stock"], ["rm_ledger"], ["rm-ledger"]]);
+    invalidate([
+      listKey,
+      ["warehouse_stock"],
+      ["jobber_stock"],
+      ["rm_ledger"],
+      ["rm-ledger"],
+      // As-of balances are derived from the ledger, so they go stale with it.
+      ["stock-as-of"],
+    ]);
 
   const save = async (post: boolean) => {
     if (busy) return;
@@ -607,7 +640,11 @@ export function ItemVoucher({ config }: { config: ItemVoucherConfig }) {
           >
             <FormSection title="Voucher">
               <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-                <Field label="Voucher date" required>
+                <Field
+                  label="Voucher date"
+                  required
+                  hint="Stock is checked as on this date, so a dispatch can be entered late."
+                >
                   <Input
                     type="date"
                     value={date}
@@ -616,7 +653,17 @@ export function ItemVoucher({ config }: { config: ItemVoucherConfig }) {
                   />
                 </Field>
                 {config.sourceJobber && (
-                  <Field label="Source jobber" required error={errors.fromJobber} className="sm:col-span-3">
+                  <Field
+                    label="Source jobber"
+                    required
+                    error={errors.fromJobber}
+                    className="sm:col-span-3"
+                    hint={
+                      config.stockScope === "JOBBER"
+                        ? "Available quantities below are this jobber's balances on the voucher date."
+                        : undefined
+                    }
+                  >
                     <SearchSelect
                       options={jobberOpts}
                       value={fromJobberId}
@@ -635,8 +682,8 @@ export function ItemVoucher({ config }: { config: ItemVoucherConfig }) {
                     error={errors.jobber}
                     className="sm:col-span-3"
                     hint={
-                      config.stockScope === "JOBBER"
-                        ? "Available quantities below are this jobber's balances."
+                      config.stockScope === "JOBBER" && !config.sourceJobber
+                        ? "Available quantities below are this jobber's balances on the voucher date."
                         : undefined
                     }
                   >
@@ -685,7 +732,7 @@ export function ItemVoucher({ config }: { config: ItemVoucherConfig }) {
               description={
                 config.stockScope === "NONE"
                   ? "Each material received and its quantity."
-                  : "Each material and its quantity. A line cannot exceed what is available."
+                  : `Each material and its quantity. Available is the balance held on ${dmy(date)}, and a line cannot exceed it.`
               }
             >
               <div className="overflow-hidden rounded-md border">
@@ -744,7 +791,9 @@ export function ItemVoucher({ config }: { config: ItemVoucherConfig }) {
                             {config.stockScope !== "NONE" && (
                               <td className="num text-right text-muted-foreground">
                                 {l.material_id
-                                  ? `${KG(avail)} ${String(uom ?? "kg").toLowerCase()}`
+                                  ? stockReady
+                                    ? `${KG(avail)} ${String(uom ?? "kg").toLowerCase()}`
+                                    : "…"
                                   : NIL}
                               </td>
                             )}
@@ -913,6 +962,22 @@ export function ItemVoucher({ config }: { config: ItemVoucherConfig }) {
                     <dt className="text-xs text-muted-foreground">Date</dt>
                     <dd className="num mt-0.5">{dmy(viewing.voucher_date)}</dd>
                   </div>
+                  {viewing.status === "POSTED" && viewing.posted_at && (
+                    <div>
+                      <dt className="text-xs text-muted-foreground">Recorded</dt>
+                      <dd className="num mt-0.5">
+                        {dmy(viewing.posted_at)}
+                        {/* The business date is the movement date; posted_at is
+                            when the row was actually written. Showing both makes
+                            a catch-up entry visible instead of silent. */}
+                        {String(viewing.posted_at).slice(0, 10) > viewing.voucher_date && (
+                          <span className="ml-1 text-xs font-medium text-warning-foreground">
+                            entered late
+                          </span>
+                        )}
+                      </dd>
+                    </div>
+                  )}
                   {config.needsJobber && (
                     <div className="col-span-2">
                       <dt className="text-xs text-muted-foreground">Jobber</dt>
