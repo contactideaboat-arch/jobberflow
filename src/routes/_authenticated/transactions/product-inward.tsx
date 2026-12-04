@@ -175,7 +175,9 @@ function ProductInward() {
     (b) => b.order("voucher_date", { ascending: false }).limit(500),
     "*, jobbers(code, name), finished_products(code, name, uom), product_inward_consumption(*, raw_materials(code, name, uom))",
   );
-  const vouchers = (vouchersQuery.data ?? []) as any[];
+  // A fresh `?? []` on every render would change this array's identity and
+  // defeat the memos below, so the fallback is memoised with the query data.
+  const vouchers = useMemo(() => (vouchersQuery.data ?? []) as any[], [vouchersQuery.data]);
   const status = queryStatus(vouchersQuery);
 
   const threshold = Number((settings ?? [])[0]?.wastage_warning_threshold ?? 5);
@@ -749,38 +751,44 @@ function ProductInward() {
                   error={errors.product}
                   className="sm:col-span-2"
                   hint={
-                    bom ? (
-                      <>
-                        Active BOM <span className="num">{bom.bom_number}</span> ({bom.version}),
-                        for {PCS(bom.base_quantity)} pcs.
-                      </>
-                    ) : productId ? undefined : (
-                      "Only products with an active BOM can be received."
-                    )
+                    <>
+                      {bom ? (
+                        <>
+                          Active BOM <span className="num">{bom.bom_number}</span> ({bom.version}),
+                          for {PCS(bom.base_quantity)} pcs.{" "}
+                        </>
+                      ) : productId ? (
+                        <>
+                          No active BOM for this product yet, so production cannot be received
+                          against it.{" "}
+                        </>
+                      ) : (
+                        <>Only products with an active BOM can be received. </>
+                      )}
+                      {editable && (
+                        <Button
+                          type="button"
+                          variant="link"
+                          className="h-auto px-0 align-baseline text-xs"
+                          onClick={() => setOpenNewProductDialog(true)}
+                        >
+                          <IconPlus className="size-3" /> Add a new product
+                        </Button>
+                      )}
+                    </>
                   }
                 >
-                  <div className="flex gap-2">
-                    <SearchSelect
-                      className="min-w-0 flex-1"
-                      options={productOpts}
-                      value={productId}
-                      onChange={(value) => {
-                        setProductId(value);
-                        setErrors((e) => ({ ...e, product: undefined }));
-                      }}
-                    />
-                    {editable && (
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="outline"
-                        className="shrink-0"
-                        onClick={() => setOpenNewProductDialog(true)}
-                      >
-                        <IconPlus /> New
-                      </Button>
-                    )}
-                  </div>
+                  <SearchSelect
+                    options={productOpts}
+                    value={productId}
+                    placeholder={
+                      productOpts.length ? "Select a product…" : "No products yet — add one"
+                    }
+                    onChange={(value) => {
+                      setProductId(value);
+                      setErrors((e) => ({ ...e, product: undefined }));
+                    }}
+                  />
                 </Field>
                 <Field label="Pieces received" required error={errors.qty}>
                   <NumInput
