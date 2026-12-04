@@ -61,7 +61,11 @@ export const Route = createFileRoute("/_authenticated/transactions/product-inwar
           "Receive finished products from jobbers. Standard BOM consumption plus one overall wastage figure per voucher.",
       },
       { property: "og:title", content: "Product inward | JobberFlow" },
-      { property: "og:description", content: "Receive finished products from jobbers. Standard BOM consumption plus one overall wastage figure per voucher." },
+      {
+        property: "og:description",
+        content:
+          "Receive finished products from jobbers. Standard BOM consumption plus one overall wastage figure per voucher.",
+      },
       { property: "og:type", content: "website" },
       { name: "twitter:card", content: "summary" },
     ],
@@ -82,6 +86,15 @@ type Errors = {
   qty?: string | undefined;
   wastage?: string | undefined;
 };
+
+/*
+ * The same lists the products master offers, so a product created here is
+ * indistinguishable from one created on that screen. The column is free text,
+ * which means a second list would drift.
+ */
+const PRODUCT_CATEGORIES = ["BUCKET", "MUG", "TUB", "CHAIR", "STOOL", "STORAGE", "CRATE", "OTHER"];
+const PRODUCT_UOMS = ["PCS", "SET", "KG"];
+const BLANK_PRODUCT = { code: "", name: "", category: "OTHER", uom: "PCS", description: "" };
 
 function ProductInward() {
   const { data: role } = useRole();
@@ -108,11 +121,14 @@ function ProductInward() {
   const [productId, setProductId] = useState("");
   const [qty, setQty] = useState(0);
   const [wastage, setWastage] = useState(0);
+  const [openNewProductDialog, setOpenNewProductDialog] = useState(false);
+  const [newProductBusy, setNewProductBusy] = useState(false);
   const [challan, setChallan] = useState("");
   const [batch, setBatch] = useState("");
   const [prodRef, setProdRef] = useState("");
   const [wastageRemarks, setWastageRemarks] = useState("");
   const [remarks, setRemarks] = useState("");
+  const [form, setForm] = useState(BLANK_PRODUCT);
 
   const { data: jobbers } = useRows("jobbers", ["jobbers"], (b) =>
     b.eq("status", true).order("code"),
@@ -120,6 +136,12 @@ function ProductInward() {
   const { data: products } = useRows("finished_products", ["finished_products"], (b) =>
     b.eq("status", true).order("code"),
   );
+  /*
+   * A product created from this form is kept here as well as in the query
+   * cache. The cache refetch is asynchronous, and the dropdown must show the
+   * new product the moment it becomes the selected value.
+   */
+  const [addedProducts, setAddedProducts] = useState<any[]>([]);
   const { data: boms } = useRows(
     "bom_headers",
     ["bom-active"],
@@ -146,11 +168,67 @@ function ProductInward() {
     value: j.id,
     label: `${j.code}, ${j.name}`,
   }));
-  const productOpts = (products ?? []).map((p: any) => ({
-    value: p.id,
-    label: `${p.code}, ${p.name}`,
-  }));
+  const productOpts = [...(products ?? []), ...addedProducts]
+    .filter((p: any, i, all) => all.findIndex((x: any) => x.id === p.id) === i)
+    .sort((a: any, b: any) => String(a.code).localeCompare(String(b.code)))
+    .map((p: any) => ({
+      value: p.id,
+      label: `${p.code}, ${p.name}`,
+    }));
   const jobberName = (jobbers ?? []).find((j: any) => j.id === jobberId)?.name;
+
+  const closeNewProduct = () => {
+    setOpenNewProductDialog(false);
+    setForm({ ...BLANK_PRODUCT });
+  };
+
+  /*
+   * A product created here has to be committed before it can be received, so it
+   * is written straight to the master table and only added to the dropdown
+   * after the database returns its real id. A locally invented id would select
+   * fine and then fail the voucher's foreign key, which is a worse failure than
+   * a plain insert error.
+   */
+  const addProduct = async () => {
+    if (newProductBusy) return;
+    const code = form.code.trim().toUpperCase();
+    const name = form.name.trim();
+    if (!code) {
+      toast.error("Enter a product code.");
+      return;
+    }
+    if (!name) {
+      toast.error("Enter the product name.");
+      return;
+    }
+    setNewProductBusy(true);
+    const { data, error } = await db
+      .from("finished_products")
+      .insert({
+        code,
+        name,
+        category: form.category || "OTHER",
+        uom: form.uom || "PCS",
+        description: form.description.trim() || null,
+        status: true,
+      })
+      .select("id, code, name, category, uom, description, status")
+      .single();
+    setNewProductBusy(false);
+    if (error) {
+      toast.error(`Not added. ${errMsg(error)}`);
+      return;
+    }
+    setAddedProducts((rows) => [...rows, data]);
+    setProductId(data.id);
+    setErrors((e) => ({ ...e, product: undefined }));
+    closeNewProduct();
+    invalidate([["finished_products"]]);
+    toast.success(
+      `${data.code} added. Give it a bill of material before receiving production against it.`,
+      { duration: 8000 },
+    );
+  };
   const productName = (products ?? []).find((p: any) => p.id === productId)?.name;
 
   const primaryItem = (bom?.bom_items ?? []).find((i: any) => i.is_primary_material);
@@ -636,14 +714,28 @@ function ProductInward() {
                     )
                   }
                 >
-                  <SearchSelect
-                    options={productOpts}
-                    value={productId}
-                    onChange={(value) => {
-                      setProductId(value);
-                      setErrors((e) => ({ ...e, product: undefined }));
-                    }}
-                  />
+                  <div className="flex gap-2">
+                    <SearchSelect
+                      className="min-w-0 flex-1"
+                      options={productOpts}
+                      value={productId}
+                      onChange={(value) => {
+                        setProductId(value);
+                        setErrors((e) => ({ ...e, product: undefined }));
+                      }}
+                    />
+                    {editable && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        className="shrink-0"
+                        onClick={() => setOpenNewProductDialog(true)}
+                      >
+                        <IconPlus /> New
+                      </Button>
+                    )}
+                  </div>
                 </Field>
                 <Field label="Pieces received" required error={errors.qty}>
                   <NumInput
@@ -820,6 +912,74 @@ function ProductInward() {
               </Button>
             </DialogFooter>
           </form>
+        </DialogContent>
+      </Dialog>
+
+      {/* New product ------------------------------------------------------------ */}
+      <Dialog
+        open={openNewProductDialog}
+        onOpenChange={(value) => (value ? setOpenNewProductDialog(true) : closeNewProduct())}
+      >
+        <DialogContent className="max-w-lg">
+          <DialogHeader>
+            <DialogTitle>Add finished product</DialogTitle>
+            <DialogDescription>
+              The product is saved to the master list and selected on this voucher. Production
+              cannot be received until it has an active bill of material.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="grid gap-3 sm:grid-cols-2">
+            <Field label="Code" required hint="Saved in capitals.">
+              <Input
+                value={form.code}
+                onChange={(e) => setForm({ ...form, code: e.target.value })}
+                placeholder="FP001"
+                autoComplete="off"
+              />
+            </Field>
+            <Field label="Name" required>
+              <Input
+                value={form.name}
+                onChange={(e) => setForm({ ...form, name: e.target.value })}
+              />
+            </Field>
+            <Field label="Category">
+              <SearchSelect
+                options={PRODUCT_CATEGORIES.map((c) => ({
+                  value: c,
+                  label: c.charAt(0) + c.slice(1).toLowerCase(),
+                }))}
+                value={form.category}
+                onChange={(v) => setForm({ ...form, category: v })}
+              />
+            </Field>
+            <Field label="Unit of measure">
+              <SearchSelect
+                options={PRODUCT_UOMS.map((u) => ({ value: u, label: u }))}
+                value={form.uom}
+                onChange={(v) => setForm({ ...form, uom: v })}
+              />
+            </Field>
+            <Field label="Description" optional className="sm:col-span-2">
+              <Input
+                value={form.description}
+                onChange={(e) => setForm({ ...form, description: e.target.value })}
+              />
+            </Field>
+          </div>
+          <DialogFooter>
+            <Button type="button" variant="outline" onClick={closeNewProduct}>
+              Cancel
+            </Button>
+            <Button
+              type="button"
+              loading={newProductBusy}
+              disabled={newProductBusy}
+              onClick={() => void addProduct()}
+            >
+              Add product
+            </Button>
+          </DialogFooter>
         </DialogContent>
       </Dialog>
 
