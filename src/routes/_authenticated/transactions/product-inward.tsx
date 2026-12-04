@@ -148,6 +148,9 @@ function ProductInward() {
   const [wastageRemarks, setWastageRemarks] = useState("");
   const [remarks, setRemarks] = useState("");
   const [form, setForm] = useState<ProductDraft[]>(() => [blankProductDraft()]);
+  // The product field either picks an existing product or creates one in place.
+  const [productMode, setProductMode] = useState<"existing" | "new">("existing");
+  const [inlineDraft, setInlineDraft] = useState<ProductDraft>(() => blankProductDraft());
 
   const { data: jobbers } = useRows("jobbers", ["jobbers"], (b) =>
     b.eq("status", true).order("code"),
@@ -218,9 +221,9 @@ function ProductInward() {
    * real ids. A locally invented id would select fine and then fail the
    * voucher's foreign key, which is a worse failure than an insert error.
    */
-  const addProducts = async () => {
-    if (newProductBusy) return;
-    const rows = form.map((draft) => ({
+  const insertProducts = async (drafts: ProductDraft[]): Promise<any[] | null> => {
+    if (newProductBusy) return null;
+    const rows = drafts.map((draft) => ({
       code: draft.code.trim().toUpperCase(),
       name: draft.name.trim(),
       category: draft.category || "OTHER",
@@ -229,18 +232,18 @@ function ProductInward() {
       status: true,
     }));
     if (rows.some((row) => !row.code)) {
-      toast.error("Every product needs a code.");
-      return;
+      toast.error(rows.length === 1 ? "The product needs a code." : "Every product needs a code.");
+      return null;
     }
     if (rows.some((row) => !row.name)) {
-      toast.error("Every product needs a name.");
-      return;
+      toast.error(rows.length === 1 ? "The product needs a name." : "Every product needs a name.");
+      return null;
     }
     const seen = new Set<string>();
     for (const row of rows) {
       if (seen.has(row.code)) {
         toast.error(`${row.code} is on this list twice.`);
-        return;
+        return null;
       }
       seen.add(row.code);
     }
@@ -253,14 +256,21 @@ function ProductInward() {
     setNewProductBusy(false);
     if (error) {
       toast.error(`Not added. ${errMsg(error)}`);
-      return;
+      return null;
     }
     const added = (data ?? []) as any[];
     if (!added.length) {
       toast.error("Not added. The database returned no rows.");
-      return;
+      return null;
     }
     setAddedProducts((prev) => [...prev, ...added]);
+    invalidate([["finished_products"]]);
+    return added;
+  };
+
+  const addProducts = async () => {
+    const added = await insertProducts(form);
+    if (!added) return;
     // Only take over the selection if nothing was chosen yet; otherwise the
     // operator is mid-voucher and should keep the product they picked.
     if (!productId) {
@@ -268,7 +278,6 @@ function ProductInward() {
       setErrors((e) => ({ ...e, product: undefined }));
     }
     closeNewProduct();
-    invalidate([["finished_products"]]);
     toast.success(
       added.length === 1
         ? `${added[0].code} added. Give it a bill of material before receiving production against it.`
@@ -276,6 +285,40 @@ function ProductInward() {
       { duration: 8000 },
     );
   };
+  /** Creates the product typed in the inward form and selects it. */
+  const addInlineProduct = async () => {
+    if (newProductBusy) return;
+    if (!inlineDraft.name.trim()) {
+      toast.error("Type the product name.");
+      return;
+    }
+    // Only the name is asked for here. The code is the next free FP number,
+    // read from the whole table (inactive products included) so it cannot clash.
+    const { data: codes, error } = await db
+      .from("finished_products")
+      .select("code")
+      .ilike("code", "FP%");
+    if (error) {
+      toast.error(`Not added. ${errMsg(error)}`);
+      return;
+    }
+    const max = ((codes ?? []) as any[]).reduce((m, r) => {
+      const n = /^FP(\d+)$/i.exec(String(r.code))?.[1];
+      return n ? Math.max(m, Number(n)) : m;
+    }, 0);
+    const code = `FP${String(max + 1).padStart(3, "0")}`;
+    const added = await insertProducts([{ ...inlineDraft, code }]);
+    if (!added) return;
+    setProductId(added[0].id);
+    setErrors((e) => ({ ...e, product: undefined }));
+    setInlineDraft(blankProductDraft());
+    setProductMode("existing");
+    toast.success(
+      `${added[0].code} added and selected. Give it a bill of material before posting production against it.`,
+      { duration: 8000 },
+    );
+  };
+
   const productName = (products ?? []).find((p: any) => p.id === productId)?.name;
 
   const primaryItem = (bom?.bom_items ?? []).find((i: any) => i.is_primary_material);
@@ -359,6 +402,8 @@ function ProductInward() {
     setWastageRemarks("");
     setRemarks("");
     setErrors({});
+    setProductMode("existing");
+    setInlineDraft(blankProductDraft());
   };
 
   const validate = (post: boolean) => {
@@ -745,51 +790,114 @@ function ProductInward() {
 
             <FormSection title="Production received">
               <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-                <Field
-                  label="Finished product"
-                  required
-                  error={errors.product}
-                  className="sm:col-span-2"
-                  hint={
-                    <>
-                      {bom ? (
-                        <>
-                          Active BOM <span className="num">{bom.bom_number}</span> ({bom.version}),
-                          for {PCS(bom.base_quantity)} pcs.{" "}
-                        </>
-                      ) : productId ? (
-                        <>
-                          No active BOM for this product yet, so production cannot be received
-                          against it.{" "}
-                        </>
-                      ) : (
-                        <>Only products with an active BOM can be received. </>
-                      )}
-                      {editable && (
+                <div className="space-y-2 sm:col-span-2 lg:col-span-4">
+                  {editable && (
+                    <div
+                      role="radiogroup"
+                      aria-label="Finished product source"
+                      className="inline-flex rounded-md border p-0.5"
+                    >
+                      {(
+                        [
+                          ["existing", "Select existing product"],
+                          ["new", "Add new product"],
+                        ] as const
+                      ).map(([mode, label]) => (
+                        <Button
+                          key={mode}
+                          type="button"
+                          size="sm"
+                          role="radio"
+                          aria-checked={productMode === mode}
+                          variant={productMode === mode ? "secondary" : "ghost"}
+                          className="h-7"
+                          onClick={() => setProductMode(mode)}
+                        >
+                          {mode === "new" && <IconPlus className="size-3" />}
+                          {label}
+                        </Button>
+                      ))}
+                    </div>
+                  )}
+                  {productMode === "existing" || !editable ? (
+                    <Field
+                      label="Finished product"
+                      required
+                      error={errors.product}
+                      hint={
+                        bom ? (
+                          <>
+                            Active BOM <span className="num">{bom.bom_number}</span> ({bom.version}
+                            ), for {PCS(bom.base_quantity)} pcs.
+                          </>
+                        ) : productId ? (
+                          <>
+                            No active BOM for this product yet, so production cannot be posted
+                            against it.
+                          </>
+                        ) : productOpts.length ? (
+                          <>Only products with an active BOM can be posted.</>
+                        ) : (
+                          <>No products yet. Use “Add new product” to create one.</>
+                        )
+                      }
+                    >
+                      <SearchSelect
+                        options={productOpts}
+                        value={productId}
+                        placeholder={
+                          productOpts.length ? "Select a product…" : "No products yet — add one"
+                        }
+                        onChange={(value) => {
+                          setProductId(value);
+                          setErrors((e) => ({ ...e, product: undefined }));
+                        }}
+                      />
+                    </Field>
+                  ) : (
+                    <div className="space-y-3 rounded-md border p-3">
+                      <Field
+                        label="New product name"
+                        required
+                        error={errors.product}
+                        hint="The code is given automatically. Other details can be filled in later from the products master."
+                      >
+                        <Input
+                          value={inlineDraft.name}
+                          autoComplete="off"
+                          onChange={(e) => setInlineDraft((d) => ({ ...d, name: e.target.value }))}
+                          onKeyDown={(e) => {
+                            // Enter would otherwise submit (post) the whole voucher.
+                            if (e.key === "Enter") {
+                              e.preventDefault();
+                              void addInlineProduct();
+                            }
+                          }}
+                        />
+                      </Field>
+                      <div className="flex flex-wrap items-center gap-2">
                         <Button
                           type="button"
+                          size="sm"
+                          loading={newProductBusy}
+                          disabled={newProductBusy}
+                          onClick={() => void addInlineProduct()}
+                        >
+                          <IconPlus /> Create and select
+                        </Button>
+                        <Button
+                          type="button"
+                          size="sm"
                           variant="link"
-                          className="h-auto px-0 align-baseline text-xs"
+                          className="px-0 text-xs"
                           onClick={() => setOpenNewProductDialog(true)}
                         >
-                          <IconPlus className="size-3" /> Add a new product
+                          Add several products at once
                         </Button>
-                      )}
-                    </>
-                  }
-                >
-                  <SearchSelect
-                    options={productOpts}
-                    value={productId}
-                    placeholder={
-                      productOpts.length ? "Select a product…" : "No products yet — add one"
-                    }
-                    onChange={(value) => {
-                      setProductId(value);
-                      setErrors((e) => ({ ...e, product: undefined }));
-                    }}
-                  />
-                </Field>
+                      </div>
+                    </div>
+                  )}
+                </div>
                 <Field label="Pieces received" required error={errors.qty}>
                   <NumInput
                     value={qty}
