@@ -83,9 +83,35 @@ const STATUSES = [
 type Errors = {
   jobber?: string | undefined;
   product?: string | undefined;
+};
+
+type LineErrors = {
+  product?: string | undefined;
   qty?: string | undefined;
   wastage?: string | undefined;
 };
+
+/**
+ * One finished product received on the form. A voucher holds exactly one
+ * product, so saving writes one voucher per line, all sharing the jobber,
+ * date and challan typed once at the top.
+ */
+type Line = {
+  key: string;
+  productId: string;
+  qty: number;
+  wastage: number;
+  errors: LineErrors;
+};
+
+let lineSeq = 0;
+const blankLine = (): Line => ({
+  key: `l${++lineSeq}`,
+  productId: "",
+  qty: 0,
+  wastage: 0,
+  errors: {},
+});
 
 /*
  * The same lists the products master offers, so a product created here is
@@ -137,9 +163,7 @@ function ProductInward() {
 
   const [date, setDate] = useState(today());
   const [jobberId, setJobberId] = useState("");
-  const [productId, setProductId] = useState("");
-  const [qty, setQty] = useState(0);
-  const [wastage, setWastage] = useState(0);
+  const [lines, setLines] = useState<Line[]>(() => [blankLine()]);
   const [openNewProductDialog, setOpenNewProductDialog] = useState(false);
   const [newProductBusy, setNewProductBusy] = useState(false);
   const [challan, setChallan] = useState("");
@@ -184,10 +208,7 @@ function ProductInward() {
   const status = queryStatus(vouchersQuery);
 
   const threshold = Number((settings ?? [])[0]?.wastage_warning_threshold ?? 5);
-  const bom = useMemo(
-    () => (boms ?? []).find((b: any) => b.product_id === productId),
-    [boms, productId],
-  );
+  const bomFor = (productId: string) => (boms ?? []).find((b: any) => b.product_id === productId);
   const jobberOpts = (jobbers ?? []).map((j: any) => ({
     value: j.id,
     label: `${j.code}, ${j.name}`,
@@ -271,12 +292,9 @@ function ProductInward() {
   const addProducts = async () => {
     const added = await insertProducts(form);
     if (!added) return;
-    // Only take over the selection if nothing was chosen yet; otherwise the
-    // operator is mid-voucher and should keep the product they picked.
-    if (!productId) {
-      setProductId(added[0].id);
-      setErrors((e) => ({ ...e, product: undefined }));
-    }
+    // New products fill empty lines first and then get lines of their own;
+    // a product the operator already picked is never replaced.
+    selectProducts(added.map((p) => p.id));
     closeNewProduct();
     toast.success(
       added.length === 1
@@ -309,8 +327,7 @@ function ProductInward() {
     const code = `FP${String(max + 1).padStart(3, "0")}`;
     const added = await insertProducts([{ ...inlineDraft, code }]);
     if (!added) return;
-    setProductId(added[0].id);
-    setErrors((e) => ({ ...e, product: undefined }));
+    selectProducts([added[0].id]);
     setInlineDraft(blankProductDraft());
     setProductMode("existing");
     toast.success(
@@ -319,47 +336,109 @@ function ProductInward() {
     );
   };
 
-  const productName = (products ?? []).find((p: any) => p.id === productId)?.name;
+  const productLabel = (id: string) => {
+    const p = [...(products ?? []), ...addedProducts].find((x: any) => x.id === id);
+    return p ? `${p.code}, ${p.name}` : "product";
+  };
 
-  const primaryItem = (bom?.bom_items ?? []).find((i: any) => i.is_primary_material);
+  const setLine = (key: string, patch: Partial<Line>) =>
+    setLines((rows) =>
+      rows.map((row) =>
+        row.key === key
+          ? {
+              ...row,
+              ...patch,
+              // Editing a value clears that value's error.
+              errors: {
+                ...row.errors,
+                ...Object.fromEntries(
+                  Object.keys(patch).map((k) => [k === "productId" ? "product" : k, undefined]),
+                ),
+              },
+            }
+          : row,
+      ),
+    );
+  const addLine = () => setLines((rows) => [...rows, blankLine()]);
+  const removeLine = (key: string) =>
+    setLines((rows) => (rows.length === 1 ? rows : rows.filter((row) => row.key !== key)));
+
+  function selectProducts(ids: string[]) {
+    setLines((rows) => {
+      const next = rows.slice();
+      for (const id of ids) {
+        if (next.some((row) => row.productId === id)) continue;
+        const empty = next.findIndex((row) => !row.productId);
+        if (empty >= 0) next[empty] = { ...next[empty]!, productId: id, errors: {} };
+        else next.push({ ...blankLine(), productId: id });
+      }
+      return next;
+    });
+    setErrors((e) => ({ ...e, product: undefined }));
+  }
 
   /*
-   * Preview of what posting will deduct. The server recalculates on post;
-   * this mirrors it so the operator sees the effect before saving.
+   * Per-line BOM figures. The server recalculates on post; this mirrors it so
+   * the operator sees the effect before saving.
    */
+  const lineInfo = useMemo(
+    () =>
+      lines.map((line) => {
+        const bom = (boms ?? []).find((b: any) => b.product_id === line.productId);
+        const primary = (bom?.bom_items ?? []).find((i: any) => i.is_primary_material);
+        const base = Number(bom?.base_quantity) || 1;
+        const items = (bom?.bom_items ?? [])
+          .slice()
+          .sort((a: any, b: any) => a.sequence - b.sequence)
+          .map((i: any) => {
+            const std =
+              Math.round(
+                ((Number(line.qty) / base) * Number(i.standard_quantity) + Number.EPSILON) * 1000,
+              ) / 1000;
+            const waste = i.is_primary_material ? Number(line.wastage) || 0 : 0;
+            return { item: i, std, waste };
+          });
+        const totalStd = line.qty ? items.reduce((s: number, r: any) => s + r.std, 0) : 0;
+        const wastagePct = totalStd > 0 ? ((Number(line.wastage) || 0) / totalStd) * 100 : 0;
+        return { line, bom, primary, items, totalStd, wastagePct, over: wastagePct > threshold };
+      }),
+    [lines, boms, threshold],
+  );
+
+  /** What posting every line will deduct, summed per material. */
   const preview = useMemo(() => {
-    if (!bom || !qty) return [];
-    const base = Number(bom.base_quantity) || 1;
-    return (bom.bom_items ?? [])
-      .slice()
-      .sort((a: any, b: any) => a.sequence - b.sequence)
-      .map((i: any) => {
-        const std =
-          Math.round(((Number(qty) / base) * Number(i.standard_quantity) + Number.EPSILON) * 1000) /
-          1000;
-        const waste = i.is_primary_material ? Number(wastage) || 0 : 0;
-        const avail = Number(
-          (jb ?? []).find((s: any) => s.material_id === i.material_id && s.jobber_id === jobberId)
-            ?.balance ?? 0,
-        );
-        return {
-          material_id: i.material_id,
-          name: i.raw_materials?.name,
-          code: i.raw_materials?.code,
-          primary: i.is_primary_material,
-          std,
-          waste,
-          total: std + waste,
-          avail,
-          short: std + waste > avail,
+    const byMaterial = new Map<string, any>();
+    for (const info of lineInfo) {
+      if (!info.bom || !info.line.qty) continue;
+      for (const { item, std, waste } of info.items) {
+        const row = byMaterial.get(item.material_id) ?? {
+          material_id: item.material_id,
+          name: item.raw_materials?.name,
+          code: item.raw_materials?.code,
+          primary: false,
+          std: 0,
+          waste: 0,
         };
-      });
-  }, [bom, qty, wastage, jb, jobberId]);
+        row.std += std;
+        row.waste += waste;
+        row.primary ||= item.is_primary_material;
+        byMaterial.set(item.material_id, row);
+      }
+    }
+    return [...byMaterial.values()].map((row) => {
+      const avail = Number(
+        (jb ?? []).find((s: any) => s.material_id === row.material_id && s.jobber_id === jobberId)
+          ?.balance ?? 0,
+      );
+      const total = row.std + row.waste;
+      return { ...row, total, avail, short: total > avail };
+    });
+  }, [lineInfo, jb, jobberId]);
 
   const totalStd = preview.reduce((s: number, r: any) => s + r.std, 0);
-  const wastagePct = totalStd > 0 ? ((Number(wastage) || 0) / totalStd) * 100 : 0;
+  const totalWaste = preview.reduce((s: number, r: any) => s + r.waste, 0);
   const shortages = preview.filter((r: any) => r.short);
-  const overThreshold = wastagePct > threshold;
+  const overThreshold = lineInfo.some((i) => i.over);
 
   const grid = useGrid(vouchers, {
     search: (v) =>
@@ -387,15 +466,17 @@ function ProductInward() {
     initialSort: { key: "date", direction: "desc" },
   });
 
-  const dirty = !!jobberId || !!productId || !!qty || !!wastage || !!remarks || !!challan;
+  const dirty =
+    !!jobberId ||
+    lines.some((l) => !!l.productId || !!l.qty || !!l.wastage) ||
+    !!remarks ||
+    !!challan;
   const [discardDialog, onOpenChange] = useGuardedClose(dirty && !busy, setOpen);
 
   const reset = () => {
     setDate(today());
     setJobberId("");
-    setProductId("");
-    setQty(0);
-    setWastage(0);
+    setLines([blankLine()]);
     setChallan("");
     setBatch("");
     setProdRef("");
@@ -409,15 +490,25 @@ function ProductInward() {
   const validate = (post: boolean) => {
     const next: Errors = {};
     if (!jobberId) next.jobber = "Choose the jobber who returned the goods.";
-    if (!productId) next.product = "Choose the finished product.";
-    else if (!bom) next.product = "This product has no active BOM. Create one before receiving it.";
-    else if (!primaryItem) next.product = "The active BOM has no primary material.";
-    if (!(Number(qty) > 0)) next.qty = "Enter the pieces received, more than zero.";
-    if (Number(wastage) < 0) next.wastage = "Wastage cannot be negative.";
+    const seen = new Set<string>();
+    let lineFault = false;
+    const checked = lineInfo.map(({ line, bom, primary }) => {
+      const e: LineErrors = {};
+      if (!line.productId) e.product = "Choose the finished product.";
+      else if (seen.has(line.productId)) e.product = "This product is on the form twice.";
+      else if (!bom) e.product = "This product has no active BOM. Create one before receiving it.";
+      else if (!primary) e.product = "The active BOM has no primary material.";
+      if (line.productId) seen.add(line.productId);
+      if (!(Number(line.qty) > 0)) e.qty = "Enter the pieces received, more than zero.";
+      if (Number(line.wastage) < 0) e.wastage = "Wastage cannot be negative.";
+      if (Object.values(e).some(Boolean)) lineFault = true;
+      return { ...line, errors: e };
+    });
+    setLines(checked);
     setErrors(next);
-    if (Object.values(next).some(Boolean)) return false;
+    if (lineFault || Object.values(next).some(Boolean)) return false;
     if (post && shortages.length) {
-      toast.error("The jobber does not hold enough material for this quantity. See the table.");
+      toast.error("The jobber does not hold enough material for these quantities. See the table.");
       return false;
     }
     return true;
@@ -433,61 +524,80 @@ function ProductInward() {
       ["fg_ledger"],
     ]);
 
+  /*
+   * One voucher per line, written in order. A line that fails stops nothing
+   * already saved; the summary says exactly which vouchers exist so nothing is
+   * entered twice.
+   */
   const save = async (post: boolean) => {
     if (busy || !validate(post)) return;
     setBusy(post ? "post" : "draft");
-    const { data: num, error: numErr } = await db.rpc("next_voucher_number", { _prefix: "PIN" });
-    if (numErr) {
-      setBusy(null);
-      return void toast.error(`Not saved. ${errMsg(numErr)}`);
-    }
-    const { data: created, error } = await db
-      .from("product_inward_headers")
-      .insert({
-        voucher_number: num,
-        voucher_date: date,
-        jobber_id: jobberId,
-        product_id: productId,
-        bom_id: bom.id,
-        finished_quantity: Number(qty),
-        overall_wastage_kg: Number(wastage) || 0,
-        jobber_challan_number: challan || null,
-        batch_number: batch || null,
-        production_reference: prodRef || null,
-        wastage_remarks: wastageRemarks || null,
-        remarks: remarks || null,
-        status: "DRAFT",
-      })
-      .select("id")
-      .single();
-    if (error) {
-      setBusy(null);
-      return void toast.error(`Not saved. ${errMsg(error)}`);
-    }
-    if (post) {
-      const { error: postErr } = await db.rpc("post_product_inward", { _id: created.id });
-      if (postErr) {
-        // The draft exists; close so it cannot be written twice.
-        setBusy(null);
-        setOpen(false);
-        reset();
-        setLastSavedId(created.id);
-        invalidate([["pi-list"]]);
-        return void toast.error(
-          `${num} is saved as a draft, but posting failed: ${errMsg(postErr)}. No stock moved. Post it from the register once fixed.`,
-          { duration: 10000 },
-        );
+    const done: string[] = [];
+    const drafted: string[] = [];
+    let lastId: string | null = null;
+    let failure: string | null = null;
+    for (const { line, bom } of lineInfo) {
+      const label = productLabel(line.productId);
+      const { data: num, error: numErr } = await db.rpc("next_voucher_number", { _prefix: "PIN" });
+      if (numErr) {
+        failure = `${label} not saved. ${errMsg(numErr)}`;
+        break;
       }
+      const { data: created, error } = await db
+        .from("product_inward_headers")
+        .insert({
+          voucher_number: num,
+          voucher_date: date,
+          jobber_id: jobberId,
+          product_id: line.productId,
+          bom_id: bom.id,
+          finished_quantity: Number(line.qty),
+          overall_wastage_kg: Number(line.wastage) || 0,
+          jobber_challan_number: challan || null,
+          batch_number: batch || null,
+          production_reference: prodRef || null,
+          wastage_remarks: wastageRemarks || null,
+          remarks: remarks || null,
+          status: "DRAFT",
+        })
+        .select("id")
+        .single();
+      if (error) {
+        failure = `${label} not saved. ${errMsg(error)}`;
+        break;
+      }
+      lastId = created.id;
+      if (post) {
+        const { error: postErr } = await db.rpc("post_product_inward", { _id: created.id });
+        if (postErr) {
+          drafted.push(num);
+          failure = `${num} (${label}) is saved as a draft, but posting failed: ${errMsg(postErr)}. Post it from the register once fixed.`;
+          break;
+        }
+      }
+      done.push(num);
     }
     setBusy(null);
-    toast.success(
-      post
-        ? `${num} posted. ${PCS(qty)} pcs of ${productName} received from ${jobberName}; ${KG(totalStd + (Number(wastage) || 0))} kg deducted from the jobber.`
-        : `${num} saved as a draft. No stock has moved yet.`,
-    );
+
+    if (!done.length && !drafted.length) {
+      // Nothing was written, so the form stays open for a retry.
+      return void toast.error(failure ?? "Not saved.");
+    }
+    const savedText = post
+      ? `${done.join(", ")} posted. Finished goods received from ${jobberName}.`
+      : `${done.join(", ")} saved as ${done.length === 1 ? "a draft" : "drafts"}. No stock has moved yet.`;
+    if (failure) {
+      const remaining = lines.length - done.length - drafted.length;
+      toast.error(
+        `${done.length ? `${savedText} ` : ""}${failure}${remaining ? ` ${remaining} remaining line${remaining === 1 ? " was" : "s were"} not saved; enter ${remaining === 1 ? "it" : "them"} again.` : ""}`,
+        { duration: 12000 },
+      );
+    } else {
+      toast.success(savedText);
+    }
     setOpen(false);
     reset();
-    setLastSavedId(created.id);
+    setLastSavedId(lastId);
     refresh();
   };
 
@@ -820,40 +930,101 @@ function ProductInward() {
                     </div>
                   )}
                   {productMode === "existing" || !editable ? (
-                    <Field
-                      label="Finished product"
-                      required
-                      error={errors.product}
-                      hint={
-                        bom ? (
-                          <>
-                            Active BOM <span className="num">{bom.bom_number}</span> ({bom.version}
-                            ), for {PCS(bom.base_quantity)} pcs.
-                          </>
-                        ) : productId ? (
-                          <>
-                            No active BOM for this product yet, so production cannot be posted
-                            against it.
-                          </>
-                        ) : productOpts.length ? (
-                          <>Only products with an active BOM can be posted.</>
-                        ) : (
-                          <>No products yet. Use “Add new product” to create one.</>
-                        )
-                      }
-                    >
-                      <SearchSelect
-                        options={productOpts}
-                        value={productId}
-                        placeholder={
-                          productOpts.length ? "Select a product…" : "No products yet — add one"
-                        }
-                        onChange={(value) => {
-                          setProductId(value);
-                          setErrors((e) => ({ ...e, product: undefined }));
-                        }}
-                      />
-                    </Field>
+                    <div className="space-y-2">
+                      {errors.product && (
+                        <p className="text-xs font-medium text-destructive">{errors.product}</p>
+                      )}
+                      {lineInfo.map(({ line, bom, primary, wastagePct, over }, index) => (
+                        <div key={line.key} className="rounded-md border p-3">
+                          <div className="mb-2 flex items-center justify-between">
+                            <span className="text-xs font-medium text-muted-foreground">
+                              Product {index + 1}
+                            </span>
+                            <Button
+                              type="button"
+                              size="icon"
+                              variant="ghost"
+                              aria-label={`Remove product ${index + 1}`}
+                              title={
+                                lines.length === 1
+                                  ? "Keep at least one product on the form"
+                                  : "Remove this product"
+                              }
+                              disabled={lines.length === 1}
+                              onClick={() => removeLine(line.key)}
+                            >
+                              <IconScrap className="size-3.5" />
+                            </Button>
+                          </div>
+                          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                            <Field
+                              label="Finished product"
+                              required
+                              error={line.errors.product}
+                              className="sm:col-span-2"
+                              hint={
+                                bom ? (
+                                  <>
+                                    Active BOM <span className="num">{bom.bom_number}</span> (
+                                    {bom.version}), for {PCS(bom.base_quantity)} pcs.
+                                  </>
+                                ) : line.productId ? (
+                                  <>
+                                    No active BOM for this product yet, so production cannot be
+                                    posted against it.
+                                  </>
+                                ) : productOpts.length ? (
+                                  <>Only products with an active BOM can be posted.</>
+                                ) : (
+                                  <>No products yet. Use “Add new product” to create one.</>
+                                )
+                              }
+                            >
+                              <SearchSelect
+                                options={productOpts.filter(
+                                  (o) =>
+                                    o.value === line.productId ||
+                                    !lines.some((l) => l.productId === o.value),
+                                )}
+                                value={line.productId}
+                                placeholder={
+                                  productOpts.length
+                                    ? "Select a product…"
+                                    : "No products yet — add one"
+                                }
+                                onChange={(value) => setLine(line.key, { productId: value })}
+                              />
+                            </Field>
+                            <Field label="Pieces received" required error={line.errors.qty}>
+                              <NumInput
+                                value={line.qty}
+                                step="1"
+                                onChange={(n) => setLine(line.key, { qty: n })}
+                              />
+                            </Field>
+                            <Field
+                              label="Wastage (kg)"
+                              error={line.errors.wastage}
+                              hint={
+                                <span className={cn(over && "font-medium text-destructive")}>
+                                  {PCT(wastagePct)}
+                                  {over ? " — over limit" : ""}
+                                  {primary ? `, charged to ${primary.raw_materials?.name}` : ""}
+                                </span>
+                              }
+                            >
+                              <NumInput
+                                value={line.wastage}
+                                onChange={(n) => setLine(line.key, { wastage: n })}
+                              />
+                            </Field>
+                          </div>
+                        </div>
+                      ))}
+                      <Button type="button" size="sm" variant="outline" onClick={addLine}>
+                        <IconPlus /> Add another product
+                      </Button>
+                    </div>
                   ) : (
                     <div className="space-y-3 rounded-md border p-3">
                       <Field
@@ -898,16 +1069,6 @@ function ProductInward() {
                     </div>
                   )}
                 </div>
-                <Field label="Pieces received" required error={errors.qty}>
-                  <NumInput
-                    value={qty}
-                    step="1"
-                    onChange={(n) => {
-                      setQty(n);
-                      setErrors((e) => ({ ...e, qty: undefined }));
-                    }}
-                  />
-                </Field>
                 <Field label="Batch number" optional>
                   <Input value={batch} onChange={(e) => setBatch(e.target.value)} />
                 </Field>
@@ -923,29 +1084,14 @@ function ProductInward() {
             <FormSection title="Wastage">
               <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
                 <Field
-                  label="Overall wastage (kg)"
-                  error={errors.wastage}
-                  hint={
-                    primaryItem
-                      ? `Charged to ${primaryItem.raw_materials?.name}.`
-                      : "Charged to the BOM's primary material."
-                  }
-                >
-                  <NumInput value={wastage} onChange={setWastage} />
-                </Field>
-                <Field label="Wastage %" calculated hint={`Your limit is ${PCT(threshold)}.`}>
-                  <ReadOnlyValue align="right" className={cn(overThreshold && "text-destructive")}>
-                    {PCT(wastagePct)}
-                    {overThreshold && (
-                      <span className="ml-1.5 text-xs font-medium">Over limit</span>
-                    )}
-                  </ReadOnlyValue>
-                </Field>
-                <Field
                   label="Wastage remarks"
                   optional={!overThreshold}
-                  className="sm:col-span-2"
-                  hint={overThreshold ? "Explain why wastage is over the limit." : undefined}
+                  className="sm:col-span-2 lg:col-span-4"
+                  hint={
+                    overThreshold
+                      ? `A product is over your ${PCT(threshold)} limit. Explain why.`
+                      : `Wastage is entered per product above. Your limit is ${PCT(threshold)}.`
+                  }
                 >
                   <Input
                     value={wastageRemarks}
@@ -989,7 +1135,7 @@ function ProductInward() {
                       {preview.length === 0 && (
                         <EmptyState
                           cols={6}
-                          title="Choose a jobber, a product with an active BOM and the pieces received."
+                          title="Choose a jobber, products with an active BOM and the pieces received."
                           body="This shows the standard use, the wastage charged and what each material will have left."
                         />
                       )}
@@ -1025,10 +1171,8 @@ function ProductInward() {
                         <tr>
                           <td>Total</td>
                           <td className="num text-right">{KG(totalStd)}</td>
-                          <td className="num text-right">{KG(wastage)}</td>
-                          <td className="num text-right">
-                            {KG(totalStd + (Number(wastage) || 0))}
-                          </td>
+                          <td className="num text-right">{KG(totalWaste)}</td>
+                          <td className="num text-right">{KG(totalStd + totalWaste)}</td>
                           <td colSpan={2} />
                         </tr>
                       </tfoot>

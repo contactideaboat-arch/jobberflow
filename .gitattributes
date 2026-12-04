@@ -1,0 +1,19 @@
+# Keep line endings identical to the committed blobs.
+#
+# Without this, a Windows checkout with core.autocrlf=true rewrites every file
+# to CRLF in the working tree. Prettier (endOfLine: lf) then reports a
+# "Delete ␍" error on every line, so `npm run lint` fails locally even though
+# the committed code is fine and builds on Linux.
+* text=auto eol=lf
+
+# These formats are binary: never touch their bytes.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.webp binary
+*.woff binary
+*.woff2 binary
+*.ttf binary
+*.pdf binary
