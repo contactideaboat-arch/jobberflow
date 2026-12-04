@@ -10,7 +10,7 @@ export type Database = {
   // Allows to automatically instantiate createClient with right options
   // instead of createClient<Database, { PostgrestVersion: 'XX' }>(URL, KEY)
   __InternalSupabase: {
-    PostgrestVersion: "14.15"
+    PostgrestVersion: "14.18"
   }
   public: {
     Tables: {
@@ -24,6 +24,7 @@ export type Database = {
           performed_at: string
           performed_by: string | null
         }
+        ComputedFields: never
         Insert: {
           action: string
           details?: Json | null
@@ -58,6 +59,7 @@ export type Database = {
           remarks: string | null
           version: string
         }
+        ComputedFields: never
         Insert: {
           active?: boolean
           base_quantity: number
@@ -111,6 +113,7 @@ export type Database = {
           standard_quantity: number
           uom: string
         }
+        ComputedFields: never
         Insert: {
           bom_id: string
           id?: string
@@ -167,6 +170,7 @@ export type Database = {
           updated_at: string
           wastage_warning_threshold: number
         }
+        ComputedFields: never
         Insert: {
           address?: string | null
           city?: string | null
@@ -210,6 +214,7 @@ export type Database = {
           voucher_number: string | null
           voucher_type: string
         }
+        ComputedFields: never
         Insert: {
           created_at?: string
           id?: string
@@ -262,6 +267,49 @@ export type Database = {
           },
         ]
       }
+      finished_product_price_tiers: {
+        Row: {
+          created_at: string
+          id: string
+          min_quantity: number
+          product_id: string
+          unit_price_paise: number
+          updated_at: string
+        }
+        ComputedFields: never
+        Insert: {
+          created_at?: string
+          id?: string
+          min_quantity: number
+          product_id: string
+          unit_price_paise: number
+          updated_at?: string
+        }
+        Update: {
+          created_at?: string
+          id?: string
+          min_quantity?: number
+          product_id?: string
+          unit_price_paise?: number
+          updated_at?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "finished_product_price_tiers_product_id_fkey"
+            columns: ["product_id"]
+            isOneToOne: false
+            referencedRelation: "finished_goods_stock"
+            referencedColumns: ["product_id"]
+          },
+          {
+            foreignKeyName: "finished_product_price_tiers_product_id_fkey"
+            columns: ["product_id"]
+            isOneToOne: false
+            referencedRelation: "finished_products"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
       finished_products: {
         Row: {
           category: string | null
@@ -274,6 +322,7 @@ export type Database = {
           uom: string
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
           category?: string | null
           code: string
@@ -298,43 +347,6 @@ export type Database = {
         }
         Relationships: []
       }
-      finished_product_price_tiers: {
-        Row: {
-          created_at: string
-          effective_from: string
-          effective_to: string | null
-          id: string
-          min_quantity: number
-          product_id: string
-          unit_price_paise: number
-          updated_at: string
-        }
-        Insert: {
-          created_at?: string
-          id?: string
-          min_quantity: number
-          product_id: string
-          unit_price_paise: number
-          updated_at?: string
-        }
-        Update: {
-          created_at?: string
-          id?: string
-          min_quantity?: number
-          product_id?: string
-          unit_price_paise?: number
-          updated_at?: string
-        }
-        Relationships: [
-          {
-            foreignKeyName: "finished_product_price_tiers_product_id_fkey"
-            columns: ["product_id"]
-            isOneToOne: false
-            referencedRelation: "finished_products"
-            referencedColumns: ["id"]
-          },
-        ]
-      }
       jobber_transfer_headers: {
         Row: {
           cancellation_reason: string | null
@@ -355,6 +367,7 @@ export type Database = {
           voucher_date: string
           voucher_number: string
         }
+        ComputedFields: never
         Insert: {
           cancellation_reason?: string | null
           cancelled_at?: string | null
@@ -395,6 +408,13 @@ export type Database = {
         }
         Relationships: [
           {
+            foreignKeyName: "jobber_transfer_headers_from_jobber_id_fkey"
+            columns: ["from_jobber_id"]
+            isOneToOne: false
+            referencedRelation: "jobbers"
+            referencedColumns: ["id"]
+          },
+          {
             foreignKeyName: "jobber_transfer_headers_jobber_id_fkey"
             columns: ["jobber_id"]
             isOneToOne: false
@@ -411,6 +431,7 @@ export type Database = {
           quantity: number
           remarks: string | null
         }
+        ComputedFields: never
         Insert: {
           header_id: string
           id?: string
@@ -472,6 +493,7 @@ export type Database = {
           updated_at: string
           updated_by: string | null
         }
+        ComputedFields: never
         Insert: {
           address?: string | null
           alt_phone?: string | null
@@ -535,6 +557,7 @@ export type Database = {
           voucher_date: string
           voucher_number: string
         }
+        ComputedFields: never
         Insert: {
           cancellation_reason?: string | null
           cancelled_at?: string | null
@@ -585,6 +608,7 @@ export type Database = {
           quantity: number
           remarks: string | null
         }
+        ComputedFields: never
         Insert: {
           header_id: string
           id?: string
@@ -633,6 +657,7 @@ export type Database = {
           stock_before: number
           wastage_quantity: number
         }
+        ComputedFields: never
         Insert: {
           id?: string
           material_id: string
@@ -703,6 +728,7 @@ export type Database = {
           wastage_percentage: number
           wastage_remarks: string | null
         }
+        ComputedFields: never
         Insert: {
           actual_total_consumption?: number
           batch_number?: string | null
@@ -809,6 +835,7 @@ export type Database = {
           full_name: string | null
           id: string
         }
+        ComputedFields: never
         Insert: {
           created_at?: string
           email?: string | null
@@ -844,6 +871,7 @@ export type Database = {
           voucher_date: string
           voucher_number: string
         }
+        ComputedFields: never
         Insert: {
           cancellation_reason?: string | null
           cancelled_at?: string | null
@@ -853,12 +881,12 @@ export type Database = {
           created_by?: string | null
           id?: string
           invoice_number?: string | null
+          jobber_id?: string | null
           posted_at?: string | null
           posted_by?: string | null
           reference?: string | null
           remarks?: string | null
           status?: string
-          jobber_id?: string | null
           supplier?: string | null
           transaction_type?: string
           voucher_date?: string
@@ -873,18 +901,26 @@ export type Database = {
           created_by?: string | null
           id?: string
           invoice_number?: string | null
+          jobber_id?: string | null
           posted_at?: string | null
           posted_by?: string | null
           reference?: string | null
           remarks?: string | null
           status?: string
-          jobber_id?: string | null
           supplier?: string | null
           transaction_type?: string
           voucher_date?: string
           voucher_number?: string
         }
-        Relationships: []
+        Relationships: [
+          {
+            foreignKeyName: "raw_material_inward_headers_jobber_id_fkey"
+            columns: ["jobber_id"]
+            isOneToOne: false
+            referencedRelation: "jobbers"
+            referencedColumns: ["id"]
+          },
+        ]
       }
       raw_material_inward_items: {
         Row: {
@@ -894,6 +930,7 @@ export type Database = {
           quantity: number
           remarks: string | null
         }
+        ComputedFields: never
         Insert: {
           header_id: string
           id?: string
@@ -950,6 +987,7 @@ export type Database = {
           voucher_type: string
           wastage_quantity: number
         }
+        ComputedFields: never
         Insert: {
           created_at?: string
           id?: string
@@ -1021,6 +1059,7 @@ export type Database = {
           uom: string
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
           category?: string
           code: string
@@ -1069,6 +1108,7 @@ export type Database = {
           voucher_date: string
           voucher_number: string
         }
+        ComputedFields: never
         Insert: {
           adjustment_type: string
           cancellation_reason?: string | null
@@ -1156,6 +1196,7 @@ export type Database = {
           role: Database["public"]["Enums"]["app_role"]
           user_id: string
         }
+        ComputedFields: never
         Insert: {
           created_at?: string
           id?: string
@@ -1182,6 +1223,7 @@ export type Database = {
           total_out: number | null
           uom: string | null
         }
+        ComputedFields: never
         Relationships: []
       }
       jobber_stock: {
@@ -1200,6 +1242,7 @@ export type Database = {
           uom: string | null
           wastage: number | null
         }
+        ComputedFields: never
         Relationships: [
           {
             foreignKeyName: "raw_material_ledger_jobber_id_fkey"
@@ -1236,11 +1279,12 @@ export type Database = {
           total_out: number | null
           uom: string | null
         }
+        ComputedFields: never
         Relationships: []
       }
     }
     Functions: {
-      can_write: { Args: never; Returns: boolean }
+      can_write: { Args: Record<PropertyKey, never>; Returns: boolean }
       cancel_voucher: {
         Args: { _id: string; _reason: string; _voucher_type: string }
         Returns: undefined
