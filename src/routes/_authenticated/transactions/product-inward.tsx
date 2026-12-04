@@ -2,7 +2,7 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { useMemo, useState } from "react";
 import { toast } from "sonner";
-import { IconAlert, IconPlus, IconPrint } from "@/components/icons";
+import { IconAlert, IconPlus, IconPrint, IconScrap } from "@/components/icons";
 import { PageHeader, StatusBadge } from "@/components/erp/AppShell";
 import {
   EmptyState,
@@ -94,7 +94,26 @@ type Errors = {
  */
 const PRODUCT_CATEGORIES = ["BUCKET", "MUG", "TUB", "CHAIR", "STOOL", "STORAGE", "CRATE", "OTHER"];
 const PRODUCT_UOMS = ["PCS", "SET", "KG"];
-const BLANK_PRODUCT = { code: "", name: "", category: "OTHER", uom: "PCS", description: "" };
+
+/** One row of the batch being typed. The key survives edits and removals. */
+type ProductDraft = {
+  key: string;
+  code: string;
+  name: string;
+  category: string;
+  uom: string;
+  description: string;
+};
+
+let productDraftSeq = 0;
+const blankProductDraft = (): ProductDraft => ({
+  key: `p${++productDraftSeq}`,
+  code: "",
+  name: "",
+  category: "OTHER",
+  uom: "PCS",
+  description: "",
+});
 
 function ProductInward() {
   const { data: role } = useRole();
@@ -128,7 +147,7 @@ function ProductInward() {
   const [prodRef, setProdRef] = useState("");
   const [wastageRemarks, setWastageRemarks] = useState("");
   const [remarks, setRemarks] = useState("");
-  const [form, setForm] = useState(BLANK_PRODUCT);
+  const [form, setForm] = useState<ProductDraft[]>(() => [blankProductDraft()]);
 
   const { data: jobbers } = useRows("jobbers", ["jobbers"], (b) =>
     b.eq("status", true).order("code"),
@@ -179,53 +198,79 @@ function ProductInward() {
 
   const closeNewProduct = () => {
     setOpenNewProductDialog(false);
-    setForm({ ...BLANK_PRODUCT });
+    setForm([blankProductDraft()]);
   };
 
+  const setDraft = (key: string, patch: Partial<ProductDraft>) =>
+    setForm((rows) => rows.map((row) => (row.key === key ? { ...row, ...patch } : row)));
+
+  const addDraft = () => setForm((rows) => [...rows, blankProductDraft()]);
+
+  const removeDraft = (key: string) =>
+    setForm((rows) => (rows.length === 1 ? rows : rows.filter((row) => row.key !== key)));
+
   /*
-   * A product created here has to be committed before it can be received, so it
-   * is written straight to the master table and only added to the dropdown
-   * after the database returns its real id. A locally invented id would select
-   * fine and then fail the voucher's foreign key, which is a worse failure than
-   * a plain insert error.
+   * A batch is written in one insert, so either every product on the list is
+   * created or none is: a half-saved batch is harder to explain than a plain
+   * error. Rows are only added to the dropdown after the database returns their
+   * real ids. A locally invented id would select fine and then fail the
+   * voucher's foreign key, which is a worse failure than an insert error.
    */
-  const addProduct = async () => {
+  const addProducts = async () => {
     if (newProductBusy) return;
-    const code = form.code.trim().toUpperCase();
-    const name = form.name.trim();
-    if (!code) {
-      toast.error("Enter a product code.");
+    const rows = form.map((draft) => ({
+      code: draft.code.trim().toUpperCase(),
+      name: draft.name.trim(),
+      category: draft.category || "OTHER",
+      uom: draft.uom || "PCS",
+      description: draft.description.trim() || null,
+      status: true,
+    }));
+    if (rows.some((row) => !row.code)) {
+      toast.error("Every product needs a code.");
       return;
     }
-    if (!name) {
-      toast.error("Enter the product name.");
+    if (rows.some((row) => !row.name)) {
+      toast.error("Every product needs a name.");
       return;
     }
+    const seen = new Set<string>();
+    for (const row of rows) {
+      if (seen.has(row.code)) {
+        toast.error(`${row.code} is on this list twice.`);
+        return;
+      }
+      seen.add(row.code);
+    }
+
     setNewProductBusy(true);
     const { data, error } = await db
       .from("finished_products")
-      .insert({
-        code,
-        name,
-        category: form.category || "OTHER",
-        uom: form.uom || "PCS",
-        description: form.description.trim() || null,
-        status: true,
-      })
-      .select("id, code, name, category, uom, description, status")
-      .single();
+      .insert(rows)
+      .select("id, code, name, category, uom, description, status");
     setNewProductBusy(false);
     if (error) {
       toast.error(`Not added. ${errMsg(error)}`);
       return;
     }
-    setAddedProducts((rows) => [...rows, data]);
-    setProductId(data.id);
-    setErrors((e) => ({ ...e, product: undefined }));
+    const added = (data ?? []) as any[];
+    if (!added.length) {
+      toast.error("Not added. The database returned no rows.");
+      return;
+    }
+    setAddedProducts((prev) => [...prev, ...added]);
+    // Only take over the selection if nothing was chosen yet; otherwise the
+    // operator is mid-voucher and should keep the product they picked.
+    if (!productId) {
+      setProductId(added[0].id);
+      setErrors((e) => ({ ...e, product: undefined }));
+    }
     closeNewProduct();
     invalidate([["finished_products"]]);
     toast.success(
-      `${data.code} added. Give it a bill of material before receiving production against it.`,
+      added.length === 1
+        ? `${added[0].code} added. Give it a bill of material before receiving production against it.`
+        : `${added.length} products added. Each needs a bill of material before production can be received against it.`,
       { duration: 8000 },
     );
   };
@@ -920,53 +965,82 @@ function ProductInward() {
         open={openNewProductDialog}
         onOpenChange={(value) => (value ? setOpenNewProductDialog(true) : closeNewProduct())}
       >
-        <DialogContent className="max-w-lg">
+        <DialogContent className="max-h-[92dvh] overflow-y-auto sm:max-w-2xl">
           <DialogHeader>
-            <DialogTitle>Add finished product</DialogTitle>
+            <DialogTitle>Add finished products</DialogTitle>
             <DialogDescription>
-              The product is saved to the master list and selected on this voucher. Production
-              cannot be received until it has an active bill of material.
+              Added to the master list in one go. Codes are saved in capitals, and each product
+              needs a bill of material before production can be received against it.
             </DialogDescription>
           </DialogHeader>
-          <div className="grid gap-3 sm:grid-cols-2">
-            <Field label="Code" required hint="Saved in capitals.">
-              <Input
-                value={form.code}
-                onChange={(e) => setForm({ ...form, code: e.target.value })}
-                placeholder="FP001"
-                autoComplete="off"
-              />
-            </Field>
-            <Field label="Name" required>
-              <Input
-                value={form.name}
-                onChange={(e) => setForm({ ...form, name: e.target.value })}
-              />
-            </Field>
-            <Field label="Category">
-              <SearchSelect
-                options={PRODUCT_CATEGORIES.map((c) => ({
-                  value: c,
-                  label: c.charAt(0) + c.slice(1).toLowerCase(),
-                }))}
-                value={form.category}
-                onChange={(v) => setForm({ ...form, category: v })}
-              />
-            </Field>
-            <Field label="Unit of measure">
-              <SearchSelect
-                options={PRODUCT_UOMS.map((u) => ({ value: u, label: u }))}
-                value={form.uom}
-                onChange={(v) => setForm({ ...form, uom: v })}
-              />
-            </Field>
-            <Field label="Description" optional className="sm:col-span-2">
-              <Input
-                value={form.description}
-                onChange={(e) => setForm({ ...form, description: e.target.value })}
-              />
-            </Field>
+          <div className="space-y-3">
+            {form.map((draft, index) => (
+              <div key={draft.key} className="rounded-md border p-3">
+                <div className="mb-2 flex items-center justify-between">
+                  <span className="text-xs font-medium text-muted-foreground">
+                    Product {index + 1}
+                  </span>
+                  <Button
+                    type="button"
+                    size="icon"
+                    variant="ghost"
+                    aria-label={`Remove product ${index + 1}`}
+                    title={
+                      form.length === 1
+                        ? "Keep at least one product on the list"
+                        : "Remove this product"
+                    }
+                    disabled={form.length === 1}
+                    onClick={() => removeDraft(draft.key)}
+                  >
+                    <IconScrap className="size-3.5" />
+                  </Button>
+                </div>
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <Field label="Code" required>
+                    <Input
+                      value={draft.code}
+                      onChange={(e) => setDraft(draft.key, { code: e.target.value })}
+                      placeholder="FP001"
+                      autoComplete="off"
+                    />
+                  </Field>
+                  <Field label="Name" required>
+                    <Input
+                      value={draft.name}
+                      onChange={(e) => setDraft(draft.key, { name: e.target.value })}
+                    />
+                  </Field>
+                  <Field label="Category">
+                    <SearchSelect
+                      options={PRODUCT_CATEGORIES.map((c) => ({
+                        value: c,
+                        label: c.charAt(0) + c.slice(1).toLowerCase(),
+                      }))}
+                      value={draft.category}
+                      onChange={(v) => setDraft(draft.key, { category: v })}
+                    />
+                  </Field>
+                  <Field label="Unit of measure">
+                    <SearchSelect
+                      options={PRODUCT_UOMS.map((u) => ({ value: u, label: u }))}
+                      value={draft.uom}
+                      onChange={(v) => setDraft(draft.key, { uom: v })}
+                    />
+                  </Field>
+                  <Field label="Description" optional className="sm:col-span-2">
+                    <Input
+                      value={draft.description}
+                      onChange={(e) => setDraft(draft.key, { description: e.target.value })}
+                    />
+                  </Field>
+                </div>
+              </div>
+            ))}
           </div>
+          <Button type="button" size="sm" variant="outline" onClick={addDraft}>
+            <IconPlus /> Add another product
+          </Button>
           <DialogFooter>
             <Button type="button" variant="outline" onClick={closeNewProduct}>
               Cancel
@@ -975,9 +1049,9 @@ function ProductInward() {
               type="button"
               loading={newProductBusy}
               disabled={newProductBusy}
-              onClick={() => void addProduct()}
+              onClick={() => void addProducts()}
             >
-              Add product
+              {form.length === 1 ? "Add product" : `Add ${form.length} products`}
             </Button>
           </DialogFooter>
         </DialogContent>
